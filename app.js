@@ -1,7 +1,10 @@
 (() => {
   "use strict";
 
-  const STORAGE_KEY = "diemdanh_tabs9_v1";
+  const ACCOUNTS_KEY = "diemdanh_tabs9_accounts_v1";
+  const LEGACY_STORAGE_KEY = "diemdanh_tabs9_v1";
+  const USER_DATA_PREFIX = "diemdanh_tabs9_data_";
+  const DEFAULT_SESSION = "Buổi Sáng";
 
   const STATUS_LABELS = {
     present: "Có mặt",
@@ -9,6 +12,14 @@
     unexcused: "Vắng không phép",
     late: "Đi trễ",
     unmarked: "Chưa điểm danh"
+  };
+
+  const STATUS_SHORT = {
+    present: "CM",
+    excused: "VCP",
+    unexcused: "VKP",
+    late: "ĐT",
+    unmarked: "-"
   };
 
   const FILTER_LABELS = {
@@ -20,6 +31,58 @@
     present: "Học sinh có mặt",
     unmarked: "Học sinh chưa điểm danh"
   };
+
+  // Pure-JS SHA-256 so password hashing works identically on HTTPS, localhost, and LAN HTTP
+  function sha256(str) {
+    const utf8 = unescape(encodeURIComponent(str));
+    const words = [];
+    for (let i = 0; i < utf8.length; i++) {
+      words[i >> 2] |= utf8.charCodeAt(i) << (24 - (i % 4) * 8);
+    }
+    const bitLen = utf8.length * 8;
+    words[bitLen >> 5] |= 0x80 << (24 - (bitLen % 32));
+    words[((bitLen + 64 >> 9) << 4) + 15] = bitLen;
+
+    const k = [
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+    ];
+    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+    const rotr = (n, x) => (x >>> n) | (x << (32 - n));
+
+    for (let i = 0; i < words.length; i += 16) {
+      const w = new Array(64);
+      for (let t = 0; t < 16; t++) w[t] = words[i + t] | 0;
+      for (let t = 16; t < 64; t++) {
+        const s0 = rotr(7, w[t - 15]) ^ rotr(18, w[t - 15]) ^ (w[t - 15] >>> 3);
+        const s1 = rotr(17, w[t - 2]) ^ rotr(19, w[t - 2]) ^ (w[t - 2] >>> 10);
+        w[t] = (w[t - 16] + s0 + w[t - 7] + s1) | 0;
+      }
+      let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+      for (let t = 0; t < 64; t++) {
+        const S1 = rotr(6, e) ^ rotr(11, e) ^ rotr(25, e);
+        const ch = (e & f) ^ (~e & g);
+        const temp1 = (h + S1 + ch + k[t] + w[t]) | 0;
+        const S0 = rotr(2, a) ^ rotr(13, a) ^ rotr(22, a);
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const temp2 = (S0 + maj) | 0;
+        h = g; g = f; f = e; e = (d + temp1) | 0;
+        d = c; c = b; b = a; a = (temp1 + temp2) | 0;
+      }
+      h0 = (h0 + a) | 0; h1 = (h1 + b) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0;
+      h4 = (h4 + e) | 0; h5 = (h5 + f) | 0; h6 = (h6 + g) | 0; h7 = (h7 + h) | 0;
+    }
+    return [h0, h1, h2, h3, h4, h5, h6, h7]
+      .map((n) => (n >>> 0).toString(16).padStart(8, "0"))
+      .join("");
+  }
 
   function todayISO() {
     const d = new Date();
@@ -33,49 +96,135 @@
     return `${d}/${m}/${y}`;
   }
 
+  function formatTimeVN(isoDateTime) {
+    if (!isoDateTime) return "";
+    const d = new Date(isoDateTime);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" }) +
+      " " + d.toLocaleDateString("vi-VN");
+  }
+
   function uid(prefix = "id") {
     return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
   }
 
-  function loadState() {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && Array.isArray(parsed.classes) && parsed.classes.length > 0) {
-          return parsed;
+  function makeSessionKey(date, sessionName) {
+    return `${date}__${sessionName || DEFAULT_SESSION}`;
+  }
+
+  function normalizeState(parsed) {
+    if (!parsed || !Array.isArray(parsed.classes) || parsed.classes.length === 0) {
+      return null;
+    }
+    if (!parsed.currentDate) parsed.currentDate = todayISO();
+    if (!parsed.currentSessionName) parsed.currentSessionName = DEFAULT_SESSION;
+
+    for (const cls of parsed.classes) {
+      if (!Array.isArray(cls.students)) cls.students = [];
+      if (!cls.records || typeof cls.records !== "object") cls.records = {};
+      if (!cls.sessionNotes || typeof cls.sessionNotes !== "object") cls.sessionNotes = {};
+      if (!Array.isArray(cls.savedSessions)) cls.savedSessions = [];
+
+      for (const key of Object.keys(cls.records)) {
+        if (/^\d{4}-\d{2}-\d{2}$/.test(key)) {
+          const newKey = makeSessionKey(key, DEFAULT_SESSION);
+          if (!cls.records[newKey]) {
+            cls.records[newKey] = cls.records[key];
+          }
+          delete cls.records[key];
         }
       }
-    } catch (e) {
-      console.warn("Could not load state:", e);
     }
+    return parsed;
+  }
 
+  function createEmptyState() {
     const defaultClassId = uid("cls");
     return {
       currentClassId: defaultClassId,
       currentDate: todayISO(),
+      currentSessionName: DEFAULT_SESSION,
       classes: [
         {
           id: defaultClassId,
           name: "Lớp 10A1",
           students: [],
-          records: {} // records[date][studentId] = { status, note }
+          records: {},
+          sessionNotes: {},
+          savedSessions: []
         }
       ]
     };
   }
 
-  let state = loadState();
-  if (!state.currentDate) state.currentDate = todayISO();
+  // --- Account Store ---
+  function loadAccountStore() {
+    try {
+      const raw = localStorage.getItem(ACCOUNTS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.accounts)) {
+          return parsed;
+        }
+      }
+    } catch (e) {
+      console.warn("Could not load accounts:", e);
+    }
+    return { currentUsername: null, accounts: [] };
+  }
 
+  let accountStore = loadAccountStore();
+
+  function saveAccountStore() {
+    localStorage.setItem(ACCOUNTS_KEY, JSON.stringify(accountStore));
+  }
+
+  function getActiveAccount() {
+    if (!accountStore.currentUsername) return null;
+    return accountStore.accounts.find((a) => a.username === accountStore.currentUsername) || null;
+  }
+
+  function userStorageKey(username) {
+    return `${USER_DATA_PREFIX}${username}`;
+  }
+
+  function hasLegacyData() {
+    try {
+      return Boolean(localStorage.getItem(LEGACY_STORAGE_KEY));
+    } catch {
+      return false;
+    }
+  }
+
+  function loadUserState(username) {
+    try {
+      const raw = localStorage.getItem(userStorageKey(username));
+      if (raw) {
+        const normalized = normalizeState(JSON.parse(raw));
+        if (normalized) return normalized;
+      }
+    } catch (e) {
+      console.warn("Could not load user state:", e);
+    }
+    return createEmptyState();
+  }
+
+  let state = null;
+  let activeView = "attendance";
   let activeFilter = "all";
   let searchQuery = "";
+  let historySearchQuery = "";
+  let historyScope = "current";
   let pendingFileStudents = [];
   let activeImportTab = "paste";
+  let activeDetailSession = null;
+  let activeDetailFilter = "all";
 
   function saveState() {
+    const acc = getActiveAccount();
+    if (!acc || !state) return;
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      localStorage.setItem(userStorageKey(acc.username), JSON.stringify(state));
     } catch (e) {
       showToast("Không thể lưu dữ liệu vào bộ nhớ trình duyệt.");
     }
@@ -88,28 +237,35 @@
       state.currentClassId = cls.id;
     }
     if (!cls.records) cls.records = {};
+    if (!cls.sessionNotes) cls.sessionNotes = {};
+    if (!cls.savedSessions) cls.savedSessions = [];
     if (!cls.students) cls.students = [];
     return cls;
   }
 
-  function getDayRecord(cls, date) {
-    if (!cls.records[date]) cls.records[date] = {};
-    return cls.records[date];
+  function currentSessionKey() {
+    return makeSessionKey(state.currentDate, state.currentSessionName);
   }
 
-  function getStudentStatus(cls, date, studentId) {
-    const day = getDayRecord(cls, date);
+  function getSessionRecord(cls, sessionKey) {
+    if (!cls.records[sessionKey]) cls.records[sessionKey] = {};
+    return cls.records[sessionKey];
+  }
+
+  function getStudentStatus(cls, sessionKey, studentId) {
+    const day = getSessionRecord(cls, sessionKey);
     return day[studentId]?.status || "unmarked";
   }
 
-  function getStudentNote(cls, date, studentId) {
-    const day = getDayRecord(cls, date);
+  function getStudentNote(cls, sessionKey, studentId) {
+    const day = getSessionRecord(cls, sessionKey);
     return day[studentId]?.note || "";
   }
 
   function setStudentStatus(studentId, status) {
     const cls = getCurrentClass();
-    const day = getDayRecord(cls, state.currentDate);
+    const sKey = currentSessionKey();
+    const day = getSessionRecord(cls, sKey);
     const current = day[studentId]?.status || "unmarked";
     const nextStatus = current === status ? "unmarked" : status;
     day[studentId] = {
@@ -122,24 +278,52 @@
 
   function setStudentNote(studentId, note) {
     const cls = getCurrentClass();
-    const day = getDayRecord(cls, state.currentDate);
+    const sKey = currentSessionKey();
+    const day = getSessionRecord(cls, sKey);
     day[studentId] = {
       status: day[studentId]?.status || "unmarked",
       note
     };
     saveState();
     renderLiveSummary();
+    renderSessionSaveStatus();
   }
 
   // DOM References
+  const elAuthScreen = document.getElementById("authScreen");
+  const elAppShell = document.getElementById("appShell");
+  const elLoginForm = document.getElementById("loginForm");
+  const elRegisterForm = document.getElementById("registerForm");
+  const elAuthTabLogin = document.getElementById("authTabLogin");
+  const elAuthTabRegister = document.getElementById("authTabRegister");
+  const elLoginError = document.getElementById("loginError");
+  const elRegisterError = document.getElementById("registerError");
+  const elExistingAccountsBox = document.getElementById("existingAccountsBox");
+  const elExistingAccountsChips = document.getElementById("existingAccountsChips");
+  const elLegacyMigrateRow = document.getElementById("legacyMigrateRow");
+  const elCurrentUserBadge = document.getElementById("currentUserBadge");
+  const elAccountSubtitle = document.getElementById("accountSubtitle");
+
   const elClassSelect = document.getElementById("classSelect");
   const elDateInput = document.getElementById("dateInput");
+  const elSessionSelect = document.getElementById("sessionSelect");
+  const elSessionNoteInput = document.getElementById("sessionNoteInput");
+  const elSessionSaveStatus = document.getElementById("sessionSaveStatus");
   const elCurrentSessionLabel = document.getElementById("currentSessionLabel");
   const elStudentList = document.getElementById("studentListContainer");
   const elFilterBanner = document.getElementById("filterInfoBanner");
   const elSearchInput = document.getElementById("searchInput");
   const elLiveSummary = document.getElementById("liveSummaryBox");
   const elToast = document.getElementById("toast");
+
+  const elViewAttendance = document.getElementById("viewAttendance");
+  const elViewHistory = document.getElementById("viewHistory");
+  const elTabBtnAttendance = document.getElementById("tabBtnAttendance");
+  const elTabBtnHistory = document.getElementById("tabBtnHistory");
+  const elBadgeSavedCount = document.getElementById("badgeSavedCount");
+  const elHistoryList = document.getElementById("historyListContainer");
+  const elHistorySearch = document.getElementById("historySearchInput");
+  const elHistoryScope = document.getElementById("historyScopeSelect");
 
   let toastTimer = null;
   function showToast(msg) {
@@ -149,7 +333,199 @@
     toastTimer = setTimeout(() => elToast.classList.add("hidden"), 2600);
   }
 
-  function computeCounts(cls, date) {
+  // --- Auth UI & Handlers ---
+  function switchAuthTab(tab) {
+    const isLogin = tab === "login";
+    elAuthTabLogin.classList.toggle("active", isLogin);
+    elAuthTabRegister.classList.toggle("active", !isLogin);
+    elLoginForm.classList.toggle("hidden", !isLogin);
+    elRegisterForm.classList.toggle("hidden", isLogin);
+    elLoginError.classList.add("hidden");
+    elRegisterError.classList.add("hidden");
+  }
+
+  function renderAuthScreen() {
+    elAuthScreen.classList.remove("hidden");
+    elAppShell.classList.add("hidden");
+
+    if (accountStore.accounts.length > 0) {
+      elExistingAccountsBox.classList.remove("hidden");
+      elExistingAccountsChips.innerHTML = "";
+      for (const acc of accountStore.accounts) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "account-chip";
+        chip.textContent = `${acc.displayName} (@${acc.username})`;
+        chip.onclick = () => {
+          document.getElementById("loginUsername").value = acc.username;
+          document.getElementById("loginPassword").focus();
+        };
+        elExistingAccountsChips.appendChild(chip);
+      }
+      switchAuthTab("login");
+    } else {
+      elExistingAccountsBox.classList.add("hidden");
+      switchAuthTab("register");
+    }
+
+    elLegacyMigrateRow.classList.toggle("hidden", !hasLegacyData());
+  }
+
+  function enterAppForAccount(acc) {
+    accountStore.currentUsername = acc.username;
+    saveAccountStore();
+    state = loadUserState(acc.username);
+    activeView = "attendance";
+    activeFilter = "all";
+    searchQuery = "";
+    elSearchInput.value = "";
+
+    elCurrentUserBadge.textContent = `👤 ${acc.displayName} (@${acc.username})`;
+    elAccountSubtitle.textContent = `Tài khoản: ${acc.displayName} • Dữ liệu điểm danh lưu riêng theo ngày & buổi`;
+
+    elAuthScreen.classList.add("hidden");
+    elAppShell.classList.remove("hidden");
+    switchView("attendance");
+    renderAll();
+  }
+
+  elAuthTabLogin.addEventListener("click", () => switchAuthTab("login"));
+  elAuthTabRegister.addEventListener("click", () => switchAuthTab("register"));
+
+  document.querySelectorAll("[data-toggle-pw]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const input = document.getElementById(btn.dataset.togglePw);
+      if (!input) return;
+      input.type = input.type === "password" ? "text" : "password";
+    });
+  });
+
+  elLoginForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const username = document.getElementById("loginUsername").value.trim().toLowerCase();
+    const password = document.getElementById("loginPassword").value;
+
+    const acc = accountStore.accounts.find((a) => a.username === username);
+    if (!acc || sha256(`${acc.salt}:${password}`) !== acc.passwordHash) {
+      elLoginError.textContent = "Tên đăng nhập hoặc mật khẩu không đúng.";
+      elLoginError.classList.remove("hidden");
+      return;
+    }
+
+    elLoginError.classList.add("hidden");
+    document.getElementById("loginPassword").value = "";
+    enterAppForAccount(acc);
+    showToast(`Chào mừng ${acc.displayName}!`);
+  });
+
+  elRegisterForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const displayName = document.getElementById("regDisplayName").value.trim();
+    const username = document.getElementById("regUsername").value.trim().toLowerCase();
+    const password = document.getElementById("regPassword").value;
+    const confirmPw = document.getElementById("regPasswordConfirm").value;
+
+    if (!displayName) {
+      elRegisterError.textContent = "Vui lòng nhập tên hiển thị.";
+      elRegisterError.classList.remove("hidden");
+      return;
+    }
+    if (!/^[a-z0-9._-]{3,32}$/.test(username)) {
+      elRegisterError.textContent = "Tên đăng nhập gồm 3–32 ký tự chữ thường không dấu, số, dấu chấm hoặc gạch dưới.";
+      elRegisterError.classList.remove("hidden");
+      return;
+    }
+    if (accountStore.accounts.some((a) => a.username === username)) {
+      elRegisterError.textContent = `Tên đăng nhập "${username}" đã tồn tại trên máy này.`;
+      elRegisterError.classList.remove("hidden");
+      return;
+    }
+    if (password.length < 4) {
+      elRegisterError.textContent = "Mật khẩu cần ít nhất 4 ký tự.";
+      elRegisterError.classList.remove("hidden");
+      return;
+    }
+    if (password !== confirmPw) {
+      elRegisterError.textContent = "Mật khẩu nhập lại chưa khớp.";
+      elRegisterError.classList.remove("hidden");
+      return;
+    }
+
+    const salt = uid("slt");
+    const newAcc = {
+      username,
+      displayName,
+      salt,
+      passwordHash: sha256(`${salt}:${password}`),
+      createdAt: new Date().toISOString()
+    };
+
+    // Migrate legacy data if requested and present
+    if (hasLegacyData() && document.getElementById("chkMigrateLegacy").checked) {
+      try {
+        const legacy = normalizeState(JSON.parse(localStorage.getItem(LEGACY_STORAGE_KEY)));
+        if (legacy) {
+          localStorage.setItem(userStorageKey(username), JSON.stringify(legacy));
+          localStorage.removeItem(LEGACY_STORAGE_KEY);
+        }
+      } catch {
+        // Ignore malformed legacy data
+      }
+    }
+
+    accountStore.accounts.push(newAcc);
+    saveAccountStore();
+
+    elRegisterError.classList.add("hidden");
+    elRegisterForm.reset();
+    enterAppForAccount(newAcc);
+    showToast(`Đã tạo tài khoản ${displayName}!`);
+  });
+
+  document.getElementById("btnLogout").addEventListener("click", () => {
+    accountStore.currentUsername = null;
+    saveAccountStore();
+    state = null;
+    renderAuthScreen();
+    showToast("Đã đăng xuất tài khoản.");
+  });
+
+  document.getElementById("btnChangePassword").addEventListener("click", () => {
+    document.getElementById("oldPwInput").value = "";
+    document.getElementById("newPwInput").value = "";
+    document.getElementById("newPwConfirmInput").value = "";
+    openModal("passwordModal");
+  });
+
+  document.getElementById("btnConfirmChangePw").addEventListener("click", () => {
+    const acc = getActiveAccount();
+    if (!acc) return;
+    const oldPw = document.getElementById("oldPwInput").value;
+    const newPw = document.getElementById("newPwInput").value;
+    const newPwConfirm = document.getElementById("newPwConfirmInput").value;
+
+    if (sha256(`${acc.salt}:${oldPw}`) !== acc.passwordHash) {
+      showToast("Mật khẩu hiện tại không đúng.");
+      return;
+    }
+    if (newPw.length < 4) {
+      showToast("Mật khẩu mới cần ít nhất 4 ký tự.");
+      return;
+    }
+    if (newPw !== newPwConfirm) {
+      showToast("Mật khẩu mới nhập lại chưa khớp.");
+      return;
+    }
+
+    acc.salt = uid("slt");
+    acc.passwordHash = sha256(`${acc.salt}:${newPw}`);
+    saveAccountStore();
+    closeModal("passwordModal");
+    showToast("Đã đổi mật khẩu thành công!");
+  });
+
+  // --- Attendance Core ---
+  function computeCounts(cls, sessionKey) {
     const counts = {
       total: cls.students.length,
       present: 0,
@@ -160,7 +536,25 @@
       absent_all: 0
     };
     for (const s of cls.students) {
-      const st = getStudentStatus(cls, date, s.id);
+      const st = getStudentStatus(cls, sessionKey, s.id);
+      counts[st] = (counts[st] || 0) + 1;
+    }
+    counts.absent_all = counts.excused + counts.unexcused;
+    return counts;
+  }
+
+  function computeCountsFromEntries(entries) {
+    const counts = {
+      total: entries.length,
+      present: 0,
+      excused: 0,
+      unexcused: 0,
+      late: 0,
+      unmarked: 0,
+      absent_all: 0
+    };
+    for (const e of entries) {
+      const st = e.status || "unmarked";
       counts[st] = (counts[st] || 0) + 1;
     }
     counts.absent_all = counts.excused + counts.unexcused;
@@ -173,6 +567,99 @@
     return status === filter;
   }
 
+  function buildSessionSnapshot(cls, date, sessionName) {
+    const sKey = makeSessionKey(date, sessionName);
+    const entries = cls.students.map((s) => ({
+      studentId: s.id,
+      name: s.name,
+      code: s.code || "",
+      status: getStudentStatus(cls, sKey, s.id),
+      note: getStudentNote(cls, sKey, s.id).trim()
+    }));
+    return {
+      classId: cls.id,
+      className: cls.name,
+      date,
+      sessionName,
+      sessionKey: sKey,
+      sessionNote: (cls.sessionNotes[sKey] || "").trim(),
+      counts: computeCountsFromEntries(entries),
+      entries
+    };
+  }
+
+  function hasUnsavedChanges(cls, savedObj) {
+    if (!savedObj) return true;
+    const snap = buildSessionSnapshot(cls, state.currentDate, state.currentSessionName);
+    if (snap.sessionNote !== (savedObj.sessionNote || "")) return true;
+    if (snap.entries.length !== (savedObj.entries || []).length) return true;
+    for (let i = 0; i < snap.entries.length; i++) {
+      const a = snap.entries[i];
+      const b = savedObj.entries[i];
+      if (!b || a.studentId !== b.studentId || a.status !== b.status || a.note !== b.note) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function saveCurrentSessionToHistory() {
+    const cls = getCurrentClass();
+    if (cls.students.length === 0) {
+      showToast("Lớp chưa có học sinh để lưu buổi điểm danh.");
+      return;
+    }
+
+    const sKey = currentSessionKey();
+    cls.sessionNotes[sKey] = elSessionNoteInput.value.trim();
+    const snap = buildSessionSnapshot(cls, state.currentDate, state.currentSessionName);
+    const nowIso = new Date().toISOString();
+
+    const existingIdx = cls.savedSessions.findIndex((s) => s.sessionKey === sKey);
+    if (existingIdx !== -1) {
+      const prev = cls.savedSessions[existingIdx];
+      cls.savedSessions[existingIdx] = {
+        ...prev,
+        ...snap,
+        updatedAt: nowIso
+      };
+      showToast(`Đã cập nhật kết quả ${state.currentSessionName} ngày ${formatDateVN(state.currentDate)}!`);
+    } else {
+      cls.savedSessions.unshift({
+        id: uid("ses"),
+        ...snap,
+        savedAt: nowIso,
+        updatedAt: nowIso
+      });
+      showToast(`Đã lưu kết quả ${state.currentSessionName} ngày ${formatDateVN(state.currentDate)}!`);
+    }
+
+    saveState();
+    renderAll();
+  }
+
+  function renderSessionSaveStatus() {
+    const cls = getCurrentClass();
+    const sKey = currentSessionKey();
+    const saved = cls.savedSessions.find((s) => s.sessionKey === sKey);
+    const totalSavedAll = state.classes.reduce((sum, c) => sum + (c.savedSessions?.length || 0), 0);
+    elBadgeSavedCount.textContent = totalSavedAll;
+
+    if (!saved) {
+      elSessionSaveStatus.textContent = "Chưa lưu vào lịch sử";
+      elSessionSaveStatus.classList.remove("saved");
+      return;
+    }
+
+    if (hasUnsavedChanges(cls, saved)) {
+      elSessionSaveStatus.textContent = "● Có thay đổi mới — nhấn Lưu để cập nhật";
+      elSessionSaveStatus.classList.remove("saved");
+    } else {
+      elSessionSaveStatus.textContent = `✓ Đã lưu vào lịch sử (${formatTimeVN(saved.updatedAt || saved.savedAt)})`;
+      elSessionSaveStatus.classList.add("saved");
+    }
+  }
+
   function renderClassOptions() {
     elClassSelect.innerHTML = "";
     for (const cls of state.classes) {
@@ -183,8 +670,11 @@
       elClassSelect.appendChild(opt);
     }
     elDateInput.value = state.currentDate;
+    elSessionSelect.value = state.currentSessionName;
     const cls = getCurrentClass();
-    elCurrentSessionLabel.textContent = `${cls.name} • ${formatDateVN(state.currentDate)}`;
+    const sKey = currentSessionKey();
+    elSessionNoteInput.value = cls.sessionNotes[sKey] || "";
+    elCurrentSessionLabel.textContent = `${cls.name} • ${state.currentSessionName} • ${formatDateVN(state.currentDate)}`;
   }
 
   function renderStatsAndBadges(counts) {
@@ -208,25 +698,29 @@
     });
   }
 
-  function buildReportText(cls, date) {
-    const counts = computeCounts(cls, date);
+  function buildReportTextFromEntries({ className, date, sessionName, sessionNote, entries }) {
+    const counts = computeCountsFromEntries(entries);
     const excused = [];
     const unexcused = [];
     const late = [];
 
-    cls.students.forEach((s, idx) => {
-      const st = getStudentStatus(cls, date, s.id);
-      const note = getStudentNote(cls, date, s.id).trim();
-      const label = `${idx + 1}. ${s.name}${s.code ? ` (${s.code})` : ""}${note ? ` - ${note}` : ""}`;
-      if (st === "excused") excused.push(label);
-      else if (st === "unexcused") unexcused.push(label);
-      else if (st === "late") late.push(label);
+    entries.forEach((e, idx) => {
+      const note = (e.note || "").trim();
+      const label = `${idx + 1}. ${e.name}${e.code ? ` (${e.code})` : ""}${note ? ` - ${note}` : ""}`;
+      if (e.status === "excused") excused.push(label);
+      else if (e.status === "unexcused") unexcused.push(label);
+      else if (e.status === "late") late.push(label);
     });
 
     const lines = [
-      `ĐIỂM DANH ${cls.name.toUpperCase()} - NGÀY ${formatDateVN(date)}`,
-      `Sĩ số: ${counts.total} | Có mặt: ${counts.present} | Vắng: ${counts.absent_all} (CP: ${counts.excused}, KP: ${counts.unexcused}) | Đi trễ: ${counts.late}`
+      `ĐIỂM DANH ${className.toUpperCase()} - ${sessionName.toUpperCase()} - NGÀY ${formatDateVN(date)}`
     ];
+    if (sessionNote) {
+      lines.push(`Ghi chú buổi học: ${sessionNote}`);
+    }
+    lines.push(
+      `Sĩ số: ${counts.total} | Có mặt: ${counts.present} | Vắng: ${counts.absent_all} (CP: ${counts.excused}, KP: ${counts.unexcused}) | Đi trễ: ${counts.late}`
+    );
 
     if (excused.length > 0) {
       lines.push("", `Vắng có phép (${excused.length}):`, ...excused);
@@ -245,19 +739,21 @@
 
   function renderLiveSummary() {
     const cls = getCurrentClass();
-    elLiveSummary.textContent = buildReportText(cls, state.currentDate);
+    const snap = buildSessionSnapshot(cls, state.currentDate, state.currentSessionName);
+    elLiveSummary.textContent = buildReportTextFromEntries(snap);
   }
 
   function renderStudentList() {
     const cls = getCurrentClass();
+    const sKey = currentSessionKey();
     const q = searchQuery.trim().toLowerCase();
 
     const filtered = cls.students
       .map((student, index) => ({
         student,
         index,
-        status: getStudentStatus(cls, state.currentDate, student.id),
-        note: getStudentNote(cls, state.currentDate, student.id)
+        status: getStudentStatus(cls, sKey, student.id),
+        note: getStudentNote(cls, sKey, student.id)
       }))
       .filter((item) => {
         if (!matchesFilter(item.status, activeFilter)) return false;
@@ -362,13 +858,252 @@
     elStudentList.appendChild(frag);
   }
 
+  // --- History View ---
+  function getAllVisibleSavedSessions() {
+    const curCls = getCurrentClass();
+    const list = [];
+    const targetClasses = historyScope === "all" ? state.classes : [curCls];
+    for (const c of targetClasses) {
+      for (const s of c.savedSessions || []) {
+        list.push({ ...s, ownerClassId: c.id, className: c.name });
+      }
+    }
+    list.sort((a, b) => {
+      if (a.date !== b.date) return b.date.localeCompare(a.date);
+      return (b.updatedAt || b.savedAt || "").localeCompare(a.updatedAt || a.savedAt || "");
+    });
+
+    const q = historySearchQuery.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter((s) => {
+      const hay = [
+        s.className,
+        s.date,
+        formatDateVN(s.date),
+        s.sessionName,
+        s.sessionNote || ""
+      ].join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  function renderHistoryList() {
+    const sessions = getAllVisibleSavedSessions();
+    elHistoryList.innerHTML = "";
+
+    if (sessions.length === 0) {
+      elHistoryList.innerHTML = `
+        <div class="empty-state" style="grid-column: 1 / -1;">
+          <div class="empty-icon">📚</div>
+          <h3>Chưa có buổi điểm danh nào được lưu</h3>
+          <p>Tại màn hình <strong>Điểm danh buổi hiện tại</strong>, sau khi tích trạng thái học sinh, hãy nhấn nút <strong>"💾 Lưu kết quả buổi điểm danh"</strong> để lưu vào lịch sử.</p>
+          <button class="btn btn-primary" id="btnGoToAttendance">📋 Quay lại điểm danh</button>
+        </div>
+      `;
+      document.getElementById("btnGoToAttendance").onclick = () => switchView("attendance");
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const ses of sessions) {
+      const counts = ses.counts || computeCountsFromEntries(ses.entries || []);
+      const absentOrLate = (ses.entries || []).filter(
+        (e) => e.status === "excused" || e.status === "unexcused" || e.status === "late"
+      );
+      const previewText = absentOrLate.length > 0
+        ? absentOrLate
+            .slice(0, 6)
+            .map((e) => `• ${e.name}: ${STATUS_LABELS[e.status]}${e.note ? ` (${e.note})` : ""}`)
+            .join("\n") + (absentOrLate.length > 6 ? `\n...và ${absentOrLate.length - 6} học sinh khác` : "")
+        : "Không có học sinh vắng hay đi trễ.";
+
+      const card = document.createElement("article");
+      card.className = "history-card";
+      card.innerHTML = `
+        <div class="history-card-top">
+          <div>
+            <div class="history-card-title">${escapeHtml(ses.className)} • ${escapeHtml(ses.sessionName)}</div>
+            <div class="history-card-sub">Ngày ${formatDateVN(ses.date)} • Lưu lúc ${formatTimeVN(ses.updatedAt || ses.savedAt)}</div>
+          </div>
+          <button class="btn-delete-student" data-action="delete" title="Xóa buổi đã lưu" aria-label="Xóa">🗑️</button>
+        </div>
+        ${ses.sessionNote ? `<div class="history-note">${escapeHtml(ses.sessionNote)}</div>` : ""}
+        <div class="history-pills">
+          <span class="mini-pill mini-total">Sĩ số: ${counts.total}</span>
+          <span class="mini-pill mini-present">Có mặt: ${counts.present}</span>
+          <span class="mini-pill mini-excused">Vắng CP: ${counts.excused}</span>
+          <span class="mini-pill mini-unexcused">Vắng KP: ${counts.unexcused}</span>
+          <span class="mini-pill mini-late">Đi trễ: ${counts.late}</span>
+        </div>
+        <div class="history-preview-names">${escapeHtml(previewText)}</div>
+        <div class="history-card-actions">
+          <button class="btn btn-primary btn-sm" data-action="detail">👁️ Xem chi tiết</button>
+          <button class="btn btn-secondary btn-sm" data-action="copy">📋 Sao chép</button>
+          <button class="btn btn-ghost btn-sm" data-action="csv">📤 CSV</button>
+        </div>
+      `;
+
+      card.querySelector('[data-action="detail"]').onclick = () => openSessionDetailModal(ses);
+      card.querySelector('[data-action="copy"]').onclick = async () => {
+        const text = buildReportTextFromEntries(ses);
+        try {
+          await navigator.clipboard.writeText(text);
+          showToast("Đã sao chép báo cáo buổi học!");
+        } catch {
+          prompt("Sao chép nội dung bên dưới:", text);
+        }
+      };
+      card.querySelector('[data-action="csv"]').onclick = () => exportSessionCsv(ses);
+      card.querySelector('[data-action="delete"]').onclick = () => {
+        if (!confirm(`Xóa kết quả ${ses.sessionName} ngày ${formatDateVN(ses.date)} (${ses.className})?`)) return;
+        const owner = state.classes.find((c) => c.id === ses.ownerClassId);
+        if (owner) {
+          owner.savedSessions = owner.savedSessions.filter((x) => x.id !== ses.id);
+          saveState();
+          renderAll();
+          showToast("Đã xóa buổi điểm danh khỏi lịch sử.");
+        }
+      };
+
+      frag.appendChild(card);
+    }
+    elHistoryList.appendChild(frag);
+  }
+
+  function openSessionDetailModal(ses) {
+    activeDetailSession = ses;
+    activeDetailFilter = "all";
+    document.getElementById("sessionDetailTitle").textContent =
+      `${ses.className} • ${ses.sessionName} (${formatDateVN(ses.date)})`;
+    renderSessionDetailBody();
+    openModal("sessionDetailModal");
+  }
+
+  function renderSessionDetailBody() {
+    if (!activeDetailSession) return;
+    const ses = activeDetailSession;
+    const counts = computeCountsFromEntries(ses.entries || []);
+
+    document.getElementById("sessionDetailMeta").innerHTML = `
+      <span class="mini-pill mini-total">Sĩ số: ${counts.total}</span>
+      <span class="mini-pill mini-present">Có mặt: ${counts.present}</span>
+      <span class="mini-pill mini-excused">Vắng CP: ${counts.excused}</span>
+      <span class="mini-pill mini-unexcused">Vắng KP: ${counts.unexcused}</span>
+      <span class="mini-pill mini-late">Đi trễ: ${counts.late}</span>
+      ${ses.sessionNote ? `<span class="pill-date">📝 ${escapeHtml(ses.sessionNote)}</span>` : ""}
+    `;
+
+    const filterDefs = [
+      { key: "all", label: `Tất cả (${counts.total})` },
+      { key: "absent_all", label: `Vắng (${counts.absent_all})` },
+      { key: "excused", label: `Vắng CP (${counts.excused})` },
+      { key: "unexcused", label: `Vắng KP (${counts.unexcused})` },
+      { key: "late", label: `Đi trễ (${counts.late})` },
+      { key: "present", label: `Có mặt (${counts.present})` }
+    ];
+
+    const filterRow = document.getElementById("sessionDetailFilterRow");
+    filterRow.innerHTML = "";
+    for (const f of filterDefs) {
+      const btn = document.createElement("button");
+      btn.className = `btn btn-sm ${activeDetailFilter === f.key ? "btn-primary" : "btn-ghost"}`;
+      btn.textContent = f.label;
+      btn.onclick = () => {
+        activeDetailFilter = f.key;
+        renderSessionDetailBody();
+      };
+      filterRow.appendChild(btn);
+    }
+
+    const listEl = document.getElementById("sessionDetailList");
+    const items = (ses.entries || [])
+      .map((e, idx) => ({ ...e, stt: idx + 1 }))
+      .filter((e) => matchesFilter(e.status || "unmarked", activeDetailFilter));
+
+    if (items.length === 0) {
+      listEl.innerHTML = `<div class="empty-state">Không có học sinh nào ở mục lọc này.</div>`;
+      return;
+    }
+
+    listEl.innerHTML = items
+      .map(
+        (e) => `
+        <div class="detail-student-item">
+          <div>
+            <strong>${e.stt}. ${escapeHtml(e.name)}</strong>
+            ${e.code ? `<span class="student-code"> (${escapeHtml(e.code)})</span>` : ""}
+            ${e.note ? `<div class="student-code">Ghi chú: ${escapeHtml(e.note)}</div>` : ""}
+          </div>
+          <span class="status-tag tag-${e.status || "unmarked"}">${STATUS_LABELS[e.status || "unmarked"]}</span>
+        </div>
+      `
+      )
+      .join("");
+  }
+
+  function exportSessionCsv(ses) {
+    const entries = ses.entries || [];
+    if (entries.length === 0) {
+      showToast("Buổi này chưa có danh sách học sinh.");
+      return;
+    }
+    const header = ["STT", "Mã HS", "Họ và tên", "Ngày", "Buổi", "Trạng thái", "Ghi chú"];
+    const rows = [header];
+    entries.forEach((e, idx) => {
+      rows.push([
+        idx + 1,
+        e.code || "",
+        e.name,
+        formatDateVN(ses.date),
+        ses.sessionName,
+        STATUS_LABELS[e.status || "unmarked"],
+        e.note || ""
+      ]);
+    });
+    downloadCsv(
+      rows,
+      `diemdanh_${ses.className.replace(/\s+/g, "_")}_${ses.date}_${ses.sessionName.replace(/\s+/g, "_")}.csv`
+    );
+    showToast("Đã tải xuống file CSV!");
+  }
+
+  function downloadCsv(rows, filename) {
+    const csv = "\uFEFF" + rows
+      .map((r) => r.map((v) => `"${String(v).replaceAll('"', '""')}"`).join(","))
+      .join("\r\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function switchView(view) {
+    activeView = view;
+    elViewAttendance.classList.toggle("hidden", view !== "attendance");
+    elViewHistory.classList.toggle("hidden", view !== "history");
+    elTabBtnAttendance.classList.toggle("active", view === "attendance");
+    elTabBtnHistory.classList.toggle("active", view === "history");
+    if (view === "history") {
+      renderHistoryList();
+    }
+  }
+
   function renderAll() {
+    if (!state) return;
     const cls = getCurrentClass();
-    const counts = computeCounts(cls, state.currentDate);
+    const sKey = currentSessionKey();
+    const counts = computeCounts(cls, sKey);
     renderClassOptions();
     renderStatsAndBadges(counts);
     renderStudentList();
     renderLiveSummary();
+    renderSessionSaveStatus();
+    if (activeView === "history") {
+      renderHistoryList();
+    }
   }
 
   function escapeHtml(str) {
@@ -425,7 +1160,6 @@
       } else {
         const nonEmpty = rawCols.filter(Boolean);
         if (nonEmpty.length === 1) {
-          // Strip leading "1. ", "1) ", "1 - "
           name = nonEmpty[0].replace(/^\s*\d+\s*[\.\)\-:]\s+/, "").trim();
         } else if (nonEmpty.length === 2) {
           if (/^\d+$/.test(nonEmpty[0])) {
@@ -436,7 +1170,6 @@
           }
         } else if (nonEmpty.length >= 3) {
           if (/^\d+$/.test(nonEmpty[0])) {
-            // [STT, CodeOrName, NameOrOther]
             if (nonEmpty[1].length <= 12 && !nonEmpty[1].includes(" ")) {
               code = nonEmpty[1];
               name = nonEmpty[2];
@@ -462,7 +1195,6 @@
     const lines = clean.split(/\r?\n/).filter((l) => l.trim() !== "");
     if (lines.length === 0) return [];
 
-    // Detect delimiter: tab, semicolon, or comma
     const sample = lines[0];
     let delim = ",";
     if (sample.includes("\t")) delim = "\t";
@@ -495,13 +1227,11 @@
     return parseRowsToStudents(rows);
   }
 
-  // Minimal offline .xlsx (ZIP + XML) reader using browser DecompressionStream
   async function readZipEntries(arrayBuffer) {
     const bytes = new Uint8Array(arrayBuffer);
     const view = new DataView(arrayBuffer);
     const entries = {};
 
-    // Locate End of Central Directory (0x06054b50)
     let eocdOffset = -1;
     for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i--) {
       if (view.getUint32(i, true) === 0x06054b50) {
@@ -741,7 +1471,11 @@
     showToast(`Đã thêm ${name}`);
   });
 
-  // Class & Date controls
+  // View Switcher
+  elTabBtnAttendance.addEventListener("click", () => switchView("attendance"));
+  elTabBtnHistory.addEventListener("click", () => switchView("history"));
+
+  // Class, Date, Session controls
   elClassSelect.addEventListener("change", (e) => {
     state.currentClassId = e.target.value;
     saveState();
@@ -755,10 +1489,33 @@
     renderAll();
   });
 
+  elSessionSelect.addEventListener("change", (e) => {
+    state.currentSessionName = e.target.value;
+    saveState();
+    renderAll();
+  });
+
+  elSessionNoteInput.addEventListener("input", (e) => {
+    const cls = getCurrentClass();
+    cls.sessionNotes[currentSessionKey()] = e.target.value;
+    saveState();
+    renderLiveSummary();
+    renderSessionSaveStatus();
+  });
+
+  document.getElementById("btnSaveSession").addEventListener("click", saveCurrentSessionToHistory);
+
   document.getElementById("btnAddClass").addEventListener("click", () => {
     const name = prompt("Nhập tên lớp mới (ví dụ: Lớp 10A2):");
     if (!name || !name.trim()) return;
-    const newCls = { id: uid("cls"), name: name.trim(), students: [], records: {} };
+    const newCls = {
+      id: uid("cls"),
+      name: name.trim(),
+      students: [],
+      records: {},
+      sessionNotes: {},
+      savedSessions: []
+    };
     state.classes.push(newCls);
     state.currentClassId = newCls.id;
     saveState();
@@ -788,11 +1545,152 @@
     renderStudentList();
   });
 
+  // History filters & actions
+  elHistorySearch.addEventListener("input", (e) => {
+    historySearchQuery = e.target.value;
+    renderHistoryList();
+  });
+
+  elHistoryScope.addEventListener("change", (e) => {
+    historyScope = e.target.value;
+    renderHistoryList();
+  });
+
+  document.getElementById("btnExportAllSummaryCsv").addEventListener("click", () => {
+    const cls = getCurrentClass();
+    const sessions = [...(cls.savedSessions || [])].sort((a, b) => a.date.localeCompare(b.date));
+    if (sessions.length === 0) {
+      showToast("Lớp này chưa có buổi điểm danh nào được lưu.");
+      return;
+    }
+
+    const studentMap = new Map();
+    for (const s of cls.students) {
+      studentMap.set(s.id, { id: s.id, name: s.name, code: s.code || "" });
+    }
+    for (const ses of sessions) {
+      for (const e of ses.entries || []) {
+        if (!studentMap.has(e.studentId)) {
+          studentMap.set(e.studentId, { id: e.studentId, name: e.name, code: e.code || "" });
+        }
+      }
+    }
+
+    const header = [
+      "STT",
+      "Mã HS",
+      "Họ và tên",
+      "Tổng buổi",
+      "Có mặt",
+      "Vắng CP",
+      "Vắng KP",
+      "Đi trễ",
+      ...sessions.map((s) => `${formatDateVN(s.date)} (${s.sessionName})`)
+    ];
+    const rows = [header];
+
+    let idx = 0;
+    for (const stu of studentMap.values()) {
+      idx++;
+      let cm = 0;
+      let vcp = 0;
+      let vkp = 0;
+      let dt = 0;
+      const perSession = sessions.map((ses) => {
+        const entry = (ses.entries || []).find((x) => x.studentId === stu.id);
+        const st = entry?.status || "unmarked";
+        if (st === "present") cm++;
+        else if (st === "excused") vcp++;
+        else if (st === "unexcused") vkp++;
+        else if (st === "late") dt++;
+        return STATUS_SHORT[st] + (entry?.note ? ` (${entry.note})` : "");
+      });
+      rows.push([idx, stu.code, stu.name, sessions.length, cm, vcp, vkp, dt, ...perSession]);
+    }
+
+    downloadCsv(rows, `tonghop_diemdanh_${cls.name.replace(/\s+/g, "_")}.csv`);
+    showToast(`Đã xuất bảng tổng hợp ${sessions.length} buổi!`);
+  });
+
+  document.getElementById("btnBackupJson").addEventListener("click", () => {
+    const acc = getActiveAccount();
+    const prefix = acc ? acc.username : "backup";
+    const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `saoluu_${prefix}_${todayISO()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("Đã tải xuống file sao lưu dữ liệu tài khoản!");
+  });
+
+  document.getElementById("restoreJsonInput").addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const normalized = normalizeState(JSON.parse(text));
+      if (!normalized) throw new Error("Cấu trúc file sao lưu không hợp lệ.");
+      if (!confirm("Khôi phục dữ liệu từ file này sẽ thay thế dữ liệu của tài khoản hiện tại. Tiếp tục?")) {
+        return;
+      }
+      state = normalized;
+      saveState();
+      renderAll();
+      showToast("Đã khôi phục dữ liệu tài khoản thành công!");
+    } catch (err) {
+      showToast(`Lỗi khôi phục: ${err.message || err}`);
+    }
+  });
+
+  // Session Detail Modal actions
+  document.getElementById("btnDetailCopy").addEventListener("click", async () => {
+    if (!activeDetailSession) return;
+    const text = buildReportTextFromEntries(activeDetailSession);
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("Đã sao chép báo cáo!");
+    } catch {
+      prompt("Sao chép nội dung bên dưới:", text);
+    }
+  });
+
+  document.getElementById("btnDetailExportCsv").addEventListener("click", () => {
+    if (activeDetailSession) exportSessionCsv(activeDetailSession);
+  });
+
+  document.getElementById("btnDetailLoadToEdit").addEventListener("click", () => {
+    if (!activeDetailSession) return;
+    const ses = activeDetailSession;
+    const owner = state.classes.find((c) => c.id === ses.ownerClassId);
+    if (!owner) return;
+
+    state.currentClassId = owner.id;
+    state.currentDate = ses.date;
+    state.currentSessionName = ses.sessionName;
+
+    const sKey = makeSessionKey(ses.date, ses.sessionName);
+    owner.sessionNotes[sKey] = ses.sessionNote || "";
+    const dayMap = {};
+    for (const e of ses.entries || []) {
+      dayMap[e.studentId] = { status: e.status || "unmarked", note: e.note || "" };
+    }
+    owner.records[sKey] = dayMap;
+    saveState();
+    closeModal("sessionDetailModal");
+    switchView("attendance");
+    renderAll();
+    showToast(`Đã mở lại ${ses.sessionName} ngày ${formatDateVN(ses.date)} để chỉnh sửa.`);
+  });
+
   // Quick mark & reset
   document.getElementById("btnMarkAllPresent").addEventListener("click", () => {
     const cls = getCurrentClass();
     if (cls.students.length === 0) return;
-    const day = getDayRecord(cls, state.currentDate);
+    const sKey = currentSessionKey();
+    const day = getSessionRecord(cls, sKey);
     for (const s of cls.students) {
       day[s.id] = { status: "present", note: day[s.id]?.note || "" };
     }
@@ -803,11 +1701,11 @@
 
   document.getElementById("btnResetDay").addEventListener("click", () => {
     const cls = getCurrentClass();
-    if (!confirm(`Đặt lại toàn bộ trạng thái điểm danh ngày ${formatDateVN(state.currentDate)}?`)) return;
-    cls.records[state.currentDate] = {};
+    if (!confirm(`Đặt lại toàn bộ trạng thái ${state.currentSessionName} ngày ${formatDateVN(state.currentDate)}?`)) return;
+    cls.records[currentSessionKey()] = {};
     saveState();
     renderAll();
-    showToast("Đã xóa trạng thái điểm danh ngày này.");
+    showToast("Đã xóa trạng thái điểm danh buổi này.");
   });
 
   document.getElementById("btnClearRoster").addEventListener("click", () => {
@@ -820,10 +1718,11 @@
     showToast(`Đã xóa danh sách ${cls.name}`);
   });
 
-  // Copy & Export CSV
+  // Copy & Export CSV for current session
   document.getElementById("btnCopyReport").addEventListener("click", async () => {
     const cls = getCurrentClass();
-    const text = buildReportText(cls, state.currentDate);
+    const snap = buildSessionSnapshot(cls, state.currentDate, state.currentSessionName);
+    const text = buildReportTextFromEntries(snap);
     try {
       await navigator.clipboard.writeText(text);
       showToast("Đã sao chép báo cáo Vắng & Đi trễ!");
@@ -834,30 +1733,8 @@
 
   document.getElementById("btnExportCsv").addEventListener("click", () => {
     const cls = getCurrentClass();
-    if (cls.students.length === 0) {
-      showToast("Danh sách trống, chưa có dữ liệu để xuất.");
-      return;
-    }
-    const header = ["STT", "Mã HS", "Họ và tên", "Trạng thái", "Ghi chú"];
-    const rows = [header];
-    cls.students.forEach((s, idx) => {
-      const st = getStudentStatus(cls, state.currentDate, s.id);
-      const note = getStudentNote(cls, state.currentDate, s.id);
-      rows.push([idx + 1, s.code || "", s.name, STATUS_LABELS[st], note]);
-    });
-
-    const csv = "\uFEFF" + rows
-      .map((r) => r.map((v) => `"${String(v).replaceAll('"', '""')}"`).join(","))
-      .join("\r\n");
-
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `diemdanh_${cls.name.replace(/\s+/g, "_")}_${state.currentDate}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-    showToast("Đã tải xuống file CSV!");
+    const snap = buildSessionSnapshot(cls, state.currentDate, state.currentSessionName);
+    exportSessionCsv(snap);
   });
 
   // Register Service Worker for offline PWA install on Tab S9
@@ -867,5 +1744,11 @@
     });
   }
 
-  renderAll();
+  // Bootstrap: check logged-in account
+  const activeAcc = getActiveAccount();
+  if (activeAcc) {
+    enterAppForAccount(activeAcc);
+  } else {
+    renderAuthScreen();
+  }
 })();
